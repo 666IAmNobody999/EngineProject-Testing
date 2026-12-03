@@ -554,7 +554,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     // at full strength in every Attack Mode but Forced Draw; nothing happens when
     // the file does not exist. A relative "EngineKnowledge File" is looked for next
     // to the engine, then in the working directory.
-    options.add("EngineKnowledge", Option(false));
+    options.add("EngineKnowledge", Option(true));
     options.add("EngineKnowledge File", Option("EngineKnowledge.bin"));
     options.add(
       "Knowledge Mode",
