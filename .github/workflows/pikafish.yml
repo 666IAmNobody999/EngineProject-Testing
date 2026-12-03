@@ -162,6 +162,8 @@ jobs:
             name: 幻神引擎-必和棋模式      # Attack Mode ForcedDraw
           - id: 6
             name: 幻神引擎-纯人杀手模式    # Attack Mode HumanKiller
+          - id: 7
+            name: 幻神引擎-铁兵模式        # Attack Mode IronPawn
         config:
           # The PGO bench of an Android binary runs on the Linux runner: static
           # bionic executables run directly on a Linux kernel. arm64 slices run

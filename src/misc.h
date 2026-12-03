@@ -73,8 +73,8 @@ using i128 = std::_Signed128;
 
 std::string engine_version_info();
 
-// Build variant, chosen with the Makefile flag variant=1..6 (the Android
-// workflow builds all five, Windows builds the normal one and 4). It only sets
+// Build variant, chosen with the Makefile flag variant=1..7 (the Android
+// workflow builds them, Windows builds the normal one plus selected variants). It only sets
 // the default "Attack Mode"; the engine name is always 幻神引擎. The released
 // file names are set in .github/workflows/pikafish.yml.
 //   0 (no flag), 1  Attack Mode BestMove
@@ -83,10 +83,11 @@ std::string engine_version_info();
 //   4               Attack Mode HumanLikeBareKing
 //   5               Attack Mode ForcedDraw
 //   6               Attack Mode HumanKiller
+//   7               Attack Mode IronPawn
 #ifndef HS_VARIANT
     #define HS_VARIANT 0
 #endif
-static_assert(HS_VARIANT >= 0 && HS_VARIANT <= 6, "variant must be 1..6");
+static_assert(HS_VARIANT >= 0 && HS_VARIANT <= 7, "variant must be 1..7");
 
 constexpr const char* variant_attack_mode() {
     return HS_VARIANT == 2 ? "BareKing"
@@ -94,6 +95,7 @@ constexpr const char* variant_attack_mode() {
          : HS_VARIANT == 4 ? "HumanLikeBareKing"
          : HS_VARIANT == 5 ? "ForcedDraw"
          : HS_VARIANT == 6 ? "HumanKiller"
+         : HS_VARIANT == 7 ? "IronPawn"
                            : "BestMove";
 }
 // Default "Repetition Rule": AsianRule with the Makefile flag asian=yes (亚规版),
