@@ -47,9 +47,21 @@
 
 namespace Stockfish {
 
-inline int lmr_divisor(int depth) {
-    int d = std::min(depth, 16);
-    return 3000 + 7 * (d - 8) * (d - 8);
+inline int lmr_history_div(int history, int depth) {
+    const int d    = std::min(depth, 16);
+    const int diff = std::abs(d - 8);
+    switch (diff)
+    {
+    case 0 : return history / 3000;
+    case 1 : return history / 3007;
+    case 2 : return history / 3028;
+    case 3 : return history / 3063;
+    case 4 : return history / 3112;
+    case 5 : return history / 3175;
+    case 6 : return history / 3252;
+    case 7 : return history / 3343;
+    default : return history / 3448;  // diff == 8 (depth == 16 or depth == 0)
+    }
 }
 
 using namespace Search;
@@ -398,7 +410,7 @@ bool Search::Worker::iterative_deepening() {
     lowPlyHistory.fill(99);
 
     for (Color c : {WHITE, BLACK})
-        for (int i = 0; i < UINT_16_HISTORY_SIZE; i++)
+        for (int i = 0; i < MOVE_HISTORY_SIZE; i++)
             mainHistory[c][i] = mainHistory[c][i] * 747 / 1024;
 
     // Iterative deepening loop until requested to stop or the target depth is reached
@@ -541,7 +553,8 @@ bool Search::Worker::iterative_deepening() {
 
             // Start with a small aspiration window and, in the case of a fail
             // high/low, enlarge the window progressively.
-            int failedHighCnt = 0;
+            int  failedHighCnt  = 0;
+            bool everFailedHigh = false;
             if (!pvIdx)
                 failHighRecovery = std::max(0, failHighRecovery - 2);
             while (true)
@@ -553,7 +566,8 @@ bool Search::Worker::iterative_deepening() {
                 // The second line of Improved MultiPV 2 never goes beyond the cap
                 if (altLine && pvIdx)
                     adjustedDepth = std::min(adjustedDepth, altCap);
-                rootDelta = beta - alpha;
+                rootDelta        = beta - alpha;
+                rootDeltaDiv1128 = 1128 / rootDelta;
                 bestValue           = search<Root>(rootPos, ss, alpha, beta, adjustedDepth, false);
 
                 // Bring the best move to the front. It is critical that sorting
@@ -572,9 +586,10 @@ bool Search::Worker::iterative_deepening() {
                 // the last fully verified best move unless that move was losing.
                 if (threads.stop)
                 {
-                    if (!pvIdx && (failedHighCnt > 0 || rootMoves[0].inexactLower)
+                    if (!pvIdx && (failedHighCnt > 0 || everFailedHigh || rootMoves[0].inexactLower)
                         && !lastBestMovePV.empty() && !rootMoves[0].pv.empty()
                         && rootMoves[0].pv[0] != lastBestMovePV[0]
+                        && !is_win(rootMoves[0].score)
                         && !is_loss(lastBestMoveScore)
                         && !rootPos.see_ge(rootMoves[0].pv[0], -300))
                         abortedFailHighSac = true;
@@ -604,6 +619,7 @@ bool Search::Worker::iterative_deepening() {
                     alpha = std::max(beta - delta, alpha);
                     beta  = std::min(bestValue + delta, VALUE_INFINITE);
                     ++failedHighCnt;
+                    everFailedHigh = true;
                 }
                 else
                     break;
@@ -957,8 +973,10 @@ bool Search::Worker::iterative_deepening() {
             // repetition draw, favoring the shortest repetition ply.
             for (usize i = 0; bestPly > 1 && i < multiPV; ++i)
             {
-                const bool  useCur = rootMoves[i].score != -VALUE_INFINITE;
-                const Value v      = useCur ? rootMoves[i].score : rootMoves[i].previousScore;
+                const bool  useCur = rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper;
+                const Value v      = useCur ? rootMoves[i].score
+                                            : (rootMoves[i].previousScoreExact ? rootMoves[i].previousScore
+                                                                               : -VALUE_INFINITE);
                 if (v == -VALUE_INFINITE || is_decisive(v)
                     || UCIEngine::to_cp_normalized(v, rootPos) != 0)
                     continue;
@@ -1004,13 +1022,19 @@ bool Search::Worker::iterative_deepening() {
                 if (chosen)
                 {
                     RootMove& rm = rootMoves[chosen];
-                    if (bestPly == 1 && rm.score == -VALUE_INFINITE)
+                    if (bestPly == 1 && (rm.score == -VALUE_INFINITE || rm.inexactUpper))
                     {
                         rm.score = rm.uciScore = VALUE_DRAW;
                         rm.pv.resize(1);
+                        rm.unset_inexact();
                     }
-                    else if (rm.score == -VALUE_INFINITE)
+                    else if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                    {
                         rm.score = rm.uciScore = rm.previousScore;
+                        if (!rm.previousPV.empty())
+                            rm.pv = rm.previousPV;
+                        rm.unset_inexact();
+                    }
                     std::swap(rootMoves[0], rm);
                     uciPvSent = false;
                 }
@@ -1023,7 +1047,8 @@ bool Search::Worker::iterative_deepening() {
         && ((Attack::human_like(attackMode) && rootPos.game_ply() >= Attack::DrawPlayMinPly)
             || attackMode == AttackMode::FORCED_DRAW)
         && is_mainthread() && !skill.enabled()
-        && rootMoves[0].score != -VALUE_INFINITE && !is_decisive(rootMoves[0].score))
+        && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper
+        && !is_decisive(rootMoves[0].score))
     {
         const int maxCp  = attackMode == AttackMode::FORCED_DRAW ? Attack::DrawTargetCp
                                                                  : Attack::DrawPlayMaxCp;
@@ -1039,10 +1064,11 @@ bool Search::Worker::iterative_deepening() {
             for (usize i = 0; i < multiPV; ++i)
             {
                 const Value v =
-                  rootMoves[i].score != -VALUE_INFINITE
+                  (rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper)
                     ? rootMoves[i].score
-                    : (attackMode == AttackMode::FORCED_DRAW ? rootMoves[i].previousScore
-                                                             : -VALUE_INFINITE);
+                    : (attackMode == AttackMode::FORCED_DRAW && rootMoves[i].previousScoreExact
+                         ? rootMoves[i].previousScore
+                         : -VALUE_INFINITE);
                 if (v == -VALUE_INFINITE || is_decisive(v))
                     continue;
                 const int cp = UCIEngine::to_cp_normalized(v, rootPos);
@@ -1074,8 +1100,13 @@ bool Search::Worker::iterative_deepening() {
                 if (chosen)
                 {
                     RootMove& rm = rootMoves[chosen];
-                    if (rm.score == -VALUE_INFINITE)
+                    if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                    {
                         rm.score = rm.uciScore = rm.previousScore;
+                        if (!rm.previousPV.empty())
+                            rm.pv = rm.previousPV;
+                        rm.unset_inexact();
+                    }
                     std::swap(rootMoves[0], rm);
                     uciPvSent = false;  // the reported PV must match the played move
                 }
@@ -1091,7 +1122,7 @@ bool Search::Worker::iterative_deepening() {
     //   moves scored >= 0 cp, play the one closest to DrawTargetCp (50 cp).
     //   Never play a move scored below 0 cp; ties go to the higher score.
     if (attackMode == AttackMode::FORCED_DRAW && !drawPlayed && !skill.enabled()
-        && rootMoves[0].score != -VALUE_INFINITE)
+        && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper)
     {
         const Value bestScore = rootMoves[0].score;
         const bool  aboveTarget =
@@ -1102,8 +1133,10 @@ bool Search::Worker::iterative_deepening() {
         if (aboveTarget)
         {
             auto move_value = [&](usize i) {
-                return rootMoves[i].score != -VALUE_INFINITE ? rootMoves[i].score
-                                                             : rootMoves[i].previousScore;
+                if (rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper)
+                    return rootMoves[i].score;
+                return rootMoves[i].previousScoreExact ? rootMoves[i].previousScore
+                                                       : -VALUE_INFINITE;
             };
 
             usize chosen    = 0;
@@ -1146,8 +1179,13 @@ bool Search::Worker::iterative_deepening() {
             if (chosen)
             {
                 RootMove& rm = rootMoves[chosen];
-                if (rm.score == -VALUE_INFINITE)
+                if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                {
                     rm.score = rm.uciScore = rm.previousScore;
+                    if (!rm.previousPV.empty())
+                        rm.pv = rm.previousPV;
+                    rm.unset_inexact();
+                }
                 std::swap(rootMoves[0], rm);
                 uciPvSent = false;
             }
@@ -1195,8 +1233,13 @@ bool Search::Worker::iterative_deepening() {
             lastMate           = VALUE_MATE - mate_score(rm);
             if (chosen)
             {
-                if (rm.score == -VALUE_INFINITE)  // keep a real score for the next move
+                if (rm.score == -VALUE_INFINITE || rm.inexactUpper)  // keep a real score for the next move
+                {
                     rm.score = rm.uciScore = rm.previousScore;
+                    if (!rm.previousPV.empty())
+                        rm.pv = rm.previousPV;
+                    rm.unset_inexact();
+                }
                 std::swap(rootMoves[0], rm);
                 uciPvSent = false;
             }
@@ -1214,6 +1257,7 @@ bool Search::Worker::iterative_deepening() {
     // scores never take part. The chosen move is still at least a draw, as the
     // drop never exceeds the advantage.
     if (Attack::human_like(attackMode) && is_mainthread() && !skill.enabled()
+        && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper
         && !is_decisive(rootMoves[0].score))
     {
         static PRNG rng(u64(now()) | 1);
@@ -1286,8 +1330,11 @@ bool Search::Worker::iterative_deepening() {
             int   minDrop = maxDropCp + 1;
             for (usize i = 1; i < multiPV; ++i)
             {
-                const Value v = rootMoves[i].score != -VALUE_INFINITE ? rootMoves[i].score
-                                                                      : rootMoves[i].previousScore;
+                const Value v =
+                  (rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper)
+                    ? rootMoves[i].score
+                    : (rootMoves[i].previousScoreExact ? rootMoves[i].previousScore
+                                                       : -VALUE_INFINITE);
                 if (v == -VALUE_INFINITE || is_decisive(v))
                     continue;
                 const int drop = bestCp - UCIEngine::to_cp_normalized(v, rootPos);
@@ -1301,8 +1348,13 @@ bool Search::Worker::iterative_deepening() {
             if (chosen)
             {
                 RootMove& rm = rootMoves[chosen];
-                if (rm.score == -VALUE_INFINITE)  // keep a real score for the next move
+                if (rm.score == -VALUE_INFINITE || rm.inexactUpper)  // keep a real score for the next move
+                {
                     rm.score = rm.uciScore = rm.previousScore;
+                    if (!rm.previousPV.empty())
+                        rm.pv = rm.previousPV;
+                    rm.unset_inexact();
+                }
                 std::swap(rootMoves[0], rm);
                 uciPvSent = false;
                 played    = true;
@@ -1689,6 +1741,7 @@ Move Search::Skill::pick_best(const Position& pos, const RootMoves& rootMoves, u
 }
 
 
+template<bool NeedCaptureAttacked>
 void Search::Worker::do_move(Position&  pos,
                              const Move move,
                              StateInfo& st,
@@ -1707,7 +1760,10 @@ void Search::Worker::do_move(Position&  pos,
     prefetch(&(*(&ss - 3)->continuationCorrectionHistory)[pc][to]);
     prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
 
-    ss.captureToAttacked = capture && bool(pos.threats_by(ALL_PIECES) & to);
+    if constexpr (NeedCaptureAttacked)
+        ss.captureToAttacked = capture && bool(pos.threats_by(ALL_PIECES) & to);
+    else
+        ss.captureToAttacked = false;
 
     ++nodes;
 
@@ -2169,14 +2225,6 @@ moves_loop:  // When in check, search starts here
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
 
-        // In CN vs R endgames, avoid trading Cannon/Knight for a defended Rook
-        if (cnVsR && !ss->inCheck && (!rootNode || rootMoves.size() > 1) && pos.capture(move)
-            && type_of(pos.piece_on(move.to_sq())) == ROOK
-            && (type_of(pos.moved_piece(move)) == CANNON
-                || type_of(pos.moved_piece(move)) == KNIGHT)
-            && (pos.attackers_to(move.to_sq(), pos.pieces() ^ move.from_sq()) & pos.pieces(~us)))
-            continue;
-
         ss->moveCount = ++moveCount;
 
         if (rootNode && is_mainthread() && nodes > NODES_LIMIT_OUTPUT)
@@ -2190,6 +2238,16 @@ moves_loop:  // When in check, search starts here
         capture    = pos.capture(move);
         movedPiece = pos.moved_piece(move);
         givesCheck = pos.gives_check(move);
+
+        // In CN vs R endgames, avoid trading Cannon/Knight for a defended Rook.
+        // Never prune checks, losing positions, or before at least one legal move is searched
+        // (!is_loss(bestValue) guarantees bestValue > -VALUE_INFINITE).
+        if (cnVsR && !ss->inCheck && !givesCheck && !is_loss(bestValue)
+            && (!rootNode || rootMoves.size() > 1) && capture
+            && type_of(pos.piece_on(move.to_sq())) == ROOK
+            && (type_of(movedPiece) == CANNON || type_of(movedPiece) == KNIGHT)
+            && (pos.attackers_to(move.to_sq(), pos.pieces() ^ move.from_sq()) & pos.pieces(~us)))
+            continue;
 
         // Calculate new depth for this move
         newDepth = depth - 1;
@@ -2221,10 +2279,13 @@ moves_loop:  // When in check, search starts here
 
             if (capture || givesCheck)
             {
-                const bool  toAttacked    = bool(pos.threats_by(ALL_PIECES) & move.to_sq());
                 const Piece capturedPiece = pos.piece_on(move.to_sq());
                 const int   captHist =
-                  captureHistory[movedPiece][move.to_sq()][toAttacked][type_of(capturedPiece)];
+                  capture
+                    ? captureHistory[movedPiece][move.to_sq()]
+                                    [bool(pos.threats_by(ALL_PIECES) & move.to_sq())]
+                                    [type_of(capturedPiece)]
+                    : captureHistory[movedPiece][move.to_sq()][0][NO_PIECE_TYPE];
 
                 // Futility pruning for captures
                 if (!givesCheck && lmrDepth < 19)
@@ -2254,7 +2315,7 @@ moves_loop:  // When in check, search starts here
                 history += 74 * mainHistory[us][move.raw()] / 32;
 
                 // (*Scaler): Generally, lower divisors scale well
-                lmrDepth += history / lmr_divisor(depth);
+                lmrDepth += lmr_history_div(history, depth);
 
                 Value futilityValue =
                   ss->staticEval + 132 * lmrDepth + 107 * (ss->staticEval > alpha) + 313;
@@ -2906,7 +2967,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
 
         // Step 7. Make and search the move
-        do_move(pos, move, st, givesCheck, capture, *ss);
+        do_move<false>(pos, move, st, givesCheck, capture, *ss);
 
         value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
         undo_move(pos, move);
@@ -2959,7 +3020,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
 int Search::Worker::reduction(bool i, Depth d, int mn, int delta) const {
     int reductionScale = reductions[d] * reductions[mn];
-    return reductionScale - delta * 1128 / rootDelta + !i * reductionScale * 165 / 512 + 1931;
+    int deltaTerm      = (delta == 1) ? rootDeltaDiv1128 : delta * 1128 / rootDelta;
+    return reductionScale - deltaTerm + !i * reductionScale * 165 / 512 + 1931;
 }
 
 // elapsed() returns the time elapsed since the search started. If the
@@ -3081,7 +3143,8 @@ void update_all_stats(const Position& pos,
 
     CapturePieceToHistory& captureHistory = workerThread.captureHistory;
     Piece                  movedPiece     = pos.moved_piece(bestMove);
-    const Bitboard         threats        = pos.threats_by(ALL_PIECES);
+    const Bitboard         threats =
+      (pos.capture(bestMove) || capturesSearched.size() != 0) ? pos.threats_by(ALL_PIECES) : Bitboard(0);
     PieceType              capturedPiece;
 
     int bonus =

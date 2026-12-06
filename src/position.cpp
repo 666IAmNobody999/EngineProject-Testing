@@ -760,12 +760,13 @@ bool Position::gives_check(Move m) const {
 // If a pointer to the shared histories is passed, their entries for the
 // new position will be prefetched. The TT entry is already prefetched by
 // Search::Worker::do_move() via prefetch_key(), so tt is no longer used here.
-void Position::do_move(Move                      m,
-                       StateInfo&                newSt,
-                       bool                      givesCheck,
-                       Dirties&                  dirties,
-                       [[maybe_unused]] const TranspositionTable* tt = nullptr,
-                       const SharedHistories*    history = nullptr) {
+template<bool UpdateFilter>
+void Position::do_move_impl(Move                      m,
+                            StateInfo&                newSt,
+                            bool                      givesCheck,
+                            Dirties&                  dirties,
+                            [[maybe_unused]] const TranspositionTable* tt,
+                            const SharedHistories*    history) {
 
     using namespace Eval::NNUE;
 
@@ -773,7 +774,8 @@ void Position::do_move(Move                      m,
     assert(&newSt != st);
 
     // Update the bloom filter
-    ++filter[st->key];
+    if constexpr (UpdateFilter)
+        ++filter[st->key];
 
     Key k = st->key ^ Zobrist::side;
 
@@ -980,9 +982,19 @@ void Position::do_move(Move                      m,
 }
 
 
+void Position::do_move(Move                      m,
+                       StateInfo&                newSt,
+                       bool                      givesCheck,
+                       Dirties&                  dirties,
+                       const TranspositionTable* tt,
+                       const SharedHistories*    history) {
+    do_move_impl<true>(m, newSt, givesCheck, dirties, tt, history);
+}
+
 // Unmakes a move. When it returns, the position should
 // be restored to exactly the same state as before the move was made.
-void Position::undo_move(Move m) {
+template<bool UpdateFilter>
+void Position::undo_move_impl(Move m) {
 
     assert(m.is_ok());
 
@@ -1012,10 +1024,13 @@ void Position::undo_move(Move m) {
     --gamePly;
 
     // Update the bloom filter
-    --filter[st->key];
+    if constexpr (UpdateFilter)
+        --filter[st->key];
 
     assert(pos_is_ok());
 }
+
+void Position::undo_move(Move m) { undo_move_impl<true>(m); }
 
 inline void add_dirty_threat(DirtyThreats* const dts,
                              bool                PutPiece,
@@ -1199,13 +1214,15 @@ Key Position::prefetch_key(Move m) const {
 
 // Used to do a "null move": it flips
 // the side to move without executing any move on the board.
-void Position::do_null_move(StateInfo& newSt) {
+template<bool UpdateFilter>
+void Position::do_null_move_impl(StateInfo& newSt) {
 
     assert(!checkers());
     assert(&newSt != st);
 
     // Update the bloom filter
-    ++filter[st->key];
+    if constexpr (UpdateFilter)
+        ++filter[st->key];
 
     std::memcpy(&newSt, st, sizeof(StateInfo));
 
@@ -1214,6 +1231,7 @@ void Position::do_null_move(StateInfo& newSt) {
 
     st->key ^= Zobrist::side;
 
+    st->move          = Move::null();
     st->pliesFromNull = 0;
     st->repWindow     = 0;
 
@@ -1230,9 +1248,12 @@ void Position::do_null_move(StateInfo& newSt) {
     assert(pos_is_ok());
 }
 
+void Position::do_null_move(StateInfo& newSt) { do_null_move_impl<true>(newSt); }
+
 
 // Must be used to undo a "null move"
-void Position::undo_null_move() {
+template<bool UpdateFilter>
+void Position::undo_null_move_impl() {
 
     assert(!checkers());
 
@@ -1240,8 +1261,11 @@ void Position::undo_null_move() {
     sideToMove = ~sideToMove;
 
     // Update the bloom filter
-    --filter[st->key];
+    if constexpr (UpdateFilter)
+        --filter[st->key];
 }
+
+void Position::undo_null_move() { undo_null_move_impl<true>(); }
 
 
 // Tests if the SEE (Static Exchange Evaluation)
@@ -1658,9 +1682,9 @@ bool Position::has_mate_threat(Depth d, int maxDepth) {
     if (d == -1)
     {
         StateInfo nullSt;
-        do_null_move(nullSt);
+        do_null_move_impl<false>(nullSt);
         bool mateThreat = has_mate_threat(0, maxDepth);
-        undo_null_move();
+        undo_null_move_impl<false>();
         return mateThreat;
     }
 
@@ -1673,19 +1697,22 @@ bool Position::has_mate_threat(Depth d, int maxDepth) {
         if (!gives_check(check))
             continue;
 
-        do_move(check, tempSt[0]);
+        new (&scratchDirties.dirtyThreats) DirtyThreats;
+        do_move_impl<false>(check, tempSt[0], true, scratchDirties, nullptr, nullptr);
         bool solvable = false;
 
         for (const auto& evasion : MoveList<ALL>(*this))
         {
-            do_move(evasion, tempSt[1]);
+            new (&scratchDirties.dirtyThreats) DirtyThreats;
+            do_move_impl<false>(evasion, tempSt[1], gives_check(evasion), scratchDirties, nullptr,
+                                nullptr);
             solvable = !has_mate_threat(d + 1, maxDepth);
-            undo_move(evasion);
+            undo_move_impl<false>(evasion);
             if (solvable)
                 break;
         }
 
-        undo_move(check);
+        undo_move_impl<false>(check);
         if (!solvable)
             return true;
     }
@@ -2031,9 +2058,11 @@ void Position::publish_sky_history() {
 // costs a few instructions.
 bool Position::sky_chase_exceeded() {
 
-    StateInfo* const  cur = st;
-    const StateInfo*  pp  = cur->previous->previous;
-    const bool        qizhe = RuleConfig::repetitionRule == RuleConfig::RepetitionRule::QIZHE;
+    StateInfo* const cur = st;
+    if (cur->pliesFromNull == 0)
+        return false;
+    const StateInfo* pp    = cur->previous->previous;
+    const bool       qizhe = RuleConfig::repetitionRule == RuleConfig::RepetitionRule::QIZHE;
 
     bool maybe = false;
     if (cur->capturedPiece == NO_PIECE && cur->move.is_ok())
@@ -2981,6 +3010,13 @@ bool Position::idle_repetition() const {
     return false;
 }
 
+Value Position::rule_judge_detect_chases(int d, int ply) {
+    Position rollback;
+    std::memcpy((void*) &rollback, (const void*) this, offsetof(Position, filter));
+    std::memcpy((void*) rollback.idBoard, (const void*) idBoard, sizeof(idBoard));
+    return rollback.detect_chases(d, ply);
+}
+
 bool Position::rule_judge(Value& result, int ply) {
 
     using RR = RuleConfig::RepetitionRule;
@@ -3058,12 +3094,7 @@ bool Position::rule_judge(Value& result, int ply) {
                             // Sky info is missing.
                             result = detect_sky_cycle(i, ply);
                         else
-                        {
-                            Position rollback;
-                            memcpy((void*) &rollback, (const void*) this, offsetof(Position, filter));
-                            memcpy((void*) rollback.idBoard, (const void*) idBoard, sizeof(idBoard));
-                            result = rollback.detect_chases(i, ply);
-                        }
+                            result = rule_judge_detect_chases(i, ply);
                     }
                     else if (checkUs && checkThem
                              && (RuleConfig::repetitionRule == RR::SKY
