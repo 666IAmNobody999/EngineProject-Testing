@@ -216,6 +216,26 @@ jobs:
           ANDROID_NDK_BIN=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin
           echo "ANDROID_NDK_BIN=$ANDROID_NDK_BIN" >> $GITHUB_ENV
 
+      # mbedTLS (static) for https remote EngineKnowledge books (src/netfetch.cpp):
+      # Android offers native code no HTTP / TLS library. Pinned version and hash.
+      - name: Build mbedTLS
+        working-directory: ${{ runner.temp }}
+        run: |
+          MBEDTLS_VERSION=3.6.8
+          MBEDTLS_SHA256=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+          curl -fsSL -o mbedtls.tar.bz2 \
+            "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS_VERSION/mbedtls-$MBEDTLS_VERSION.tar.bz2"
+          echo "$MBEDTLS_SHA256  mbedtls.tar.bz2" | sha256sum -c -
+          tar xjf mbedtls.tar.bz2
+          if [ "${{ matrix.config.arch }}" = "arm64" ]; then TRIPLE=aarch64-linux-android29; else TRIPLE=x86_64-linux-android29; fi
+          make -C "mbedtls-$MBEDTLS_VERSION" -j4 lib CC="$ANDROID_NDK_BIN/$TRIPLE-clang" AR="$ANDROID_NDK_BIN/llvm-ar" CFLAGS="-O2"
+          PREFIX="$RUNNER_TEMP/mbedtls-android"
+          mkdir -p "$PREFIX/lib"
+          cp "mbedtls-$MBEDTLS_VERSION"/library/libmbed*.a "$PREFIX/lib/"
+          cp -r "mbedtls-$MBEDTLS_VERSION/include" "$PREFIX/"
+          ls -l "$PREFIX/lib"
+          echo "MBEDTLS_PREFIX=$PREFIX" >> $GITHUB_ENV
+
       - name: Install QEMU user mode
         if: matrix.config.runner == 'qemu'
         run: |
@@ -236,7 +256,7 @@ jobs:
           fi
           make -j4 profile-build EXE=pikafish-build RUN_PREFIX="$PREFIX" \
             variant=${{ matrix.variant.id }} asian=${{ matrix.variant.asian }} \
-            lockmode=${{ matrix.variant.lock }}
+            lockmode=${{ matrix.variant.lock }} tls="$MBEDTLS_PREFIX"
           make strip EXE=pikafish-build
           cp pikafish-build "../$EXE"
 
