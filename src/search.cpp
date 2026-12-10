@@ -963,7 +963,7 @@ bool Search::Worker::iterative_deepening() {
     // (favoring the shortest repetition ply). Only applies when the position is
     // not already losing (best move >= 0 cp).
     if (attackMode == AttackMode::FORCED_DRAW && is_mainthread() && !skill.enabled()
-        && rootMoves[0].score != -VALUE_INFINITE)
+        && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper)
     {
         const Value bestScore = rootMoves[0].score;
         const bool  notBehind =
@@ -997,8 +997,10 @@ bool Search::Worker::iterative_deepening() {
             // repetition draw, favoring the shortest repetition ply.
             for (usize i = 0; bestPly > 1 && i < multiPV; ++i)
             {
-                const bool  useCur = rootMoves[i].score != -VALUE_INFINITE;
-                const Value v      = useCur ? rootMoves[i].score : rootMoves[i].previousScore;
+                const bool  useCur = rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper;
+                const Value v      = useCur ? rootMoves[i].score
+                                            : (rootMoves[i].previousScoreExact ? rootMoves[i].previousScore
+                                                                               : -VALUE_INFINITE);
                 if (v == -VALUE_INFINITE || is_decisive(v)
                     || UCIEngine::to_cp_normalized(v, rootPos) != 0)
                     continue;
@@ -1044,13 +1046,19 @@ bool Search::Worker::iterative_deepening() {
                 if (chosen)
                 {
                     RootMove& rm = rootMoves[chosen];
-                    if (bestPly == 1 && rm.score == -VALUE_INFINITE)
+                    if (bestPly == 1 && (rm.score == -VALUE_INFINITE || rm.inexactUpper))
                     {
                         rm.score = rm.uciScore = VALUE_DRAW;
                         rm.pv.resize(1);
+                        rm.unset_inexact();
                     }
-                    else if (rm.score == -VALUE_INFINITE)
+                    else if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                    {
                         rm.score = rm.uciScore = rm.previousScore;
+                        if (!rm.previousPV.empty())
+                            rm.pv = rm.previousPV;
+                        rm.unset_inexact();
+                    }
                     std::swap(rootMoves[0], rm);
                     uciPvSent = false;
                 }
@@ -1063,7 +1071,8 @@ bool Search::Worker::iterative_deepening() {
         && ((Attack::human_like(attackMode) && rootPos.game_ply() >= Attack::DrawPlayMinPly)
             || attackMode == AttackMode::FORCED_DRAW)
         && is_mainthread() && !skill.enabled()
-        && rootMoves[0].score != -VALUE_INFINITE && !is_decisive(rootMoves[0].score))
+        && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper
+        && !is_decisive(rootMoves[0].score))
     {
         const int maxCp  = attackMode == AttackMode::FORCED_DRAW ? Attack::DrawTargetCp
                                                                  : Attack::DrawPlayMaxCp;
@@ -1079,10 +1088,11 @@ bool Search::Worker::iterative_deepening() {
             for (usize i = 0; i < multiPV; ++i)
             {
                 const Value v =
-                  rootMoves[i].score != -VALUE_INFINITE
+                  (rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper)
                     ? rootMoves[i].score
-                    : (attackMode == AttackMode::FORCED_DRAW ? rootMoves[i].previousScore
-                                                             : -VALUE_INFINITE);
+                    : (attackMode == AttackMode::FORCED_DRAW && rootMoves[i].previousScoreExact
+                         ? rootMoves[i].previousScore
+                         : -VALUE_INFINITE);
                 if (v == -VALUE_INFINITE || is_decisive(v))
                     continue;
                 const int cp = UCIEngine::to_cp_normalized(v, rootPos);
@@ -1114,8 +1124,13 @@ bool Search::Worker::iterative_deepening() {
                 if (chosen)
                 {
                     RootMove& rm = rootMoves[chosen];
-                    if (rm.score == -VALUE_INFINITE)
+                    if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                    {
                         rm.score = rm.uciScore = rm.previousScore;
+                        if (!rm.previousPV.empty())
+                            rm.pv = rm.previousPV;
+                        rm.unset_inexact();
+                    }
                     std::swap(rootMoves[0], rm);
                     uciPvSent = false;  // the reported PV must match the played move
                 }
@@ -1131,7 +1146,7 @@ bool Search::Worker::iterative_deepening() {
     //   moves scored >= 0 cp, play the one closest to DrawTargetCp (50 cp).
     //   Never play a move scored below 0 cp; ties go to the higher score.
     if (attackMode == AttackMode::FORCED_DRAW && !drawPlayed && !skill.enabled()
-        && rootMoves[0].score != -VALUE_INFINITE)
+        && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper)
     {
         const Value bestScore = rootMoves[0].score;
         const bool  aboveTarget =
@@ -1142,8 +1157,10 @@ bool Search::Worker::iterative_deepening() {
         if (aboveTarget)
         {
             auto move_value = [&](usize i) {
-                return rootMoves[i].score != -VALUE_INFINITE ? rootMoves[i].score
-                                                             : rootMoves[i].previousScore;
+                if (rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper)
+                    return rootMoves[i].score;
+                return rootMoves[i].previousScoreExact ? rootMoves[i].previousScore
+                                                       : -VALUE_INFINITE;
             };
 
             usize chosen    = 0;
@@ -1186,8 +1203,13 @@ bool Search::Worker::iterative_deepening() {
             if (chosen)
             {
                 RootMove& rm = rootMoves[chosen];
-                if (rm.score == -VALUE_INFINITE)
+                if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                {
                     rm.score = rm.uciScore = rm.previousScore;
+                    if (!rm.previousPV.empty())
+                        rm.pv = rm.previousPV;
+                    rm.unset_inexact();
+                }
                 std::swap(rootMoves[0], rm);
                 uciPvSent = false;
             }
@@ -1379,8 +1401,11 @@ bool Search::Worker::iterative_deepening() {
             int   minDrop = maxDropCp + 1;
             for (usize i = 1; i < multiPV; ++i)
             {
-                const Value v = rootMoves[i].score != -VALUE_INFINITE ? rootMoves[i].score
-                                                                      : rootMoves[i].previousScore;
+                const Value v =
+                  (rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].inexactUpper)
+                    ? rootMoves[i].score
+                    : (rootMoves[i].previousScoreExact ? rootMoves[i].previousScore
+                                                       : -VALUE_INFINITE);
                 if (v == -VALUE_INFINITE || is_decisive(v))
                     continue;
                 const int drop = bestCp - UCIEngine::to_cp_normalized(v, rootPos);
@@ -1394,8 +1419,13 @@ bool Search::Worker::iterative_deepening() {
             if (chosen)
             {
                 RootMove& rm = rootMoves[chosen];
-                if (rm.score == -VALUE_INFINITE)  // keep a real score for the next move
+                if (rm.score == -VALUE_INFINITE || rm.inexactUpper)  // keep a real score for the next move
+                {
                     rm.score = rm.uciScore = rm.previousScore;
+                    if (!rm.previousPV.empty())
+                        rm.pv = rm.previousPV;
+                    rm.unset_inexact();
+                }
                 std::swap(rootMoves[0], rm);
                 uciPvSent = false;
                 played    = true;
