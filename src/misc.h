@@ -84,10 +84,11 @@ std::string engine_version_info();
 //   5               Attack Mode ForcedDraw
 //   6               Attack Mode HumanKiller
 //   7               Attack Mode IronPawn
+//   8               Attack Mode DoubleIronSlider
 #ifndef HS_VARIANT
     #define HS_VARIANT 0
 #endif
-static_assert(HS_VARIANT >= 0 && HS_VARIANT <= 7, "variant must be 1..7");
+static_assert(HS_VARIANT >= 0 && HS_VARIANT <= 8, "variant must be 1..8");
 
 constexpr const char* variant_attack_mode() {
     return HS_VARIANT == 2 ? "BareKing"
@@ -96,6 +97,7 @@ constexpr const char* variant_attack_mode() {
          : HS_VARIANT == 5 ? "ForcedDraw"
          : HS_VARIANT == 6 ? "HumanKiller"
          : HS_VARIANT == 7 ? "IronPawn"
+         : HS_VARIANT == 8 ? "DoubleIronSlider"
                            : "BestMove";
 }
 // Default "Repetition Rule": AsianRule with the Makefile flag asian=yes (亚规版),
