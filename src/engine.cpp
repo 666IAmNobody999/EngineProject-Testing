@@ -1062,6 +1062,13 @@ void Engine::go(Search::LimitsType& limits) {
         }
     }
 
+    {
+        const bool isAnalysis =
+          limits.infinite
+          || (!limits.use_time_management() && !limits.movetime && !limits.depth
+              && !limits.nodes && !limits.mate);
+        FortressConfig::detect(pos, isAnalysis);
+    }
     threads.start_thinking(pos, states, limits);
 }
 
