@@ -507,7 +507,7 @@ ifneq ($(tls),)
 	LDFLAGS += $(TLS_LIBS)
 endif
 
-# Build variant 1..7 (default Attack Mode + engine name suffix, see misc.h).
+# Build variant 1..9 (default Attack Mode + engine name suffix, see misc.h).
 # A command-line variable, so it also reaches the PGO and universal sub-makes.
 ifneq ($(variant),)
 	CXXFLAGS += -DHS_VARIANT=$(variant)
