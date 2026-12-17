@@ -690,11 +690,12 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
       Option((std::string(variant_attack_mode())
               + (HS_LOCK_ATTACK_MODE
                    ? std::string(" var ") + variant_attack_mode()
-                   : " var BestMove var BareKing var HumanLike var HumanKiller var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider"))
+                   : " var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider"))
                .c_str(),
              variant_attack_mode(),
              [this](const Option& o) {
                  Search::Attack::killerFull = false;
+                 lastBareKing               = false;
                  const bool newIron = (o == "IronPawn");
                  if (newIron != RuleConfig::ironPawnMode)
                  {
@@ -730,6 +731,20 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "Avoid_Exchange", Option(false, [this](const Option&) {
           lastAvoidExchangeSig = -1;
+          search_clear();
+          return std::nullopt;
+      }));
+
+    // Avoid_Chasing: when enabled and at least +100 cp ahead, prefers avoiding
+    // voluntary non-capture moves and lines that newly attack opponent major
+    // pieces (rooks, knights, cannons), making play more conservative while
+    // leaving captures unrestricted. Automatically disabled in BareKing,
+    // HumanLikeBareKing, ForcedDraw, IronPawn, and DoubleIronSlider, and in
+    // BestMove when an engine match / league / Elo test is detected
+    // (WinPerf::is_engine_match()).
+    options.add(  //
+      "Avoid_Chasing", Option(false, [this](const Option&) {
+          lastAvoidChasingSide = -1;
           search_clear();
           return std::nullopt;
       }));
@@ -1098,6 +1113,12 @@ void Engine::go(Search::LimitsType& limits) {
               && !limits.nodes && !limits.mate);
         FortressConfig::detect(pos, isAnalysis);
     }
+    const bool curBareKing = Search::Attack::bare_king(Search::Attack::parse(options));
+    if (curBareKing != lastBareKing)
+    {
+        tt.clear(threads);
+        lastBareKing = curBareKing;
+    }
     if (bool(options["Avoid_Exchange"]))
     {
         const int sig = (pos.count<ROOK>(WHITE) << 12)
@@ -1108,6 +1129,13 @@ void Engine::go(Search::LimitsType& limits) {
         if (lastAvoidExchangeSig != -1 && lastAvoidExchangeSig != sig)
             tt.clear(threads);
         lastAvoidExchangeSig = sig;
+    }
+    if (bool(options["Avoid_Chasing"]))
+    {
+        const int side = int(pos.side_to_move());
+        if (lastAvoidChasingSide != -1 && lastAvoidChasingSide != side)
+            tt.clear(threads);
+        lastAvoidChasingSide = side;
     }
     threads.start_thinking(pos, states, limits);
 }
@@ -1241,8 +1269,10 @@ void Engine::new_game_state() {
     Search::Attack::killerFull = false;  // HumanKiller: pure HumanLike again
     gameBaseTime = 0;
     gamePonder   = false;
-    gameLastPly  = -1;
+    gameLastPly          = -1;
     lastAvoidExchangeSig = -1;
+    lastAvoidChasingSide = -1;
+    lastBareKing         = false;
 }
 
 void Engine::new_game() {
