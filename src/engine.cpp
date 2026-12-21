@@ -656,14 +656,16 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     pos.set(StartFEN, &states->back());
 
     options.add(  //
-      "Threads", Option(1, 1, MaxThreads, [this](const Option&) {
-          resize_threads();
+      "Threads", Option(1, 1, MaxThreads, [this](const Option& o) {
+          if (dirty || threads.num_threads() != usize(o))
+              resize_threads();
           return thread_allocation_information_as_string();
       }));
 
     options.add(  //
       "Hash", Option(1024, 1, MaxHashMB, [this](const Option& o) {
-          set_tt_size(o);
+          if (dirty || tt.size() != usize(o))
+              set_tt_size(o);
           return std::nullopt;
       }));
 
@@ -940,9 +942,8 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     RuleConfig::rule60MaxPly       = int(options["Rule60MaxPly"]);
     RuleConfig::refresh_rule60();
 
-    threads.clear();
-    threads.ensure_network_replicated();
     resize_threads();
+    dirty = false;
 }
 
 std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth depth) {
@@ -952,6 +953,7 @@ std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth 
 }
 
 void Engine::go(Search::LimitsType& limits) {
+    dirty = true;
     assert(limits.perft == 0);
     verify_network();
 
@@ -1397,8 +1399,13 @@ void Engine::search_clear() {
     wait_for_search_finished();
     idle_other_pikafish();
 
-    tt.clear(threads);
-    threads.clear();
+    if (!dirty)
+        return;
+
+    tt.clear(threads);  // initializes TT
+    threads.clear();    // initializes histories
+
+    dirty = false;
 }
 
 void Engine::set_on_update_no_moves(std::function<void(const Engine::InfoShort&)>&& f) {
@@ -1423,7 +1430,9 @@ void Engine::set_on_verify_network(std::function<void(std::string_view)>&& f) {
     onVerifyNetwork = std::move(f);
 }
 
-void Engine::wait_for_search_finished() { threads.main_thread()->wait_for_search_finished(); }
+void Engine::wait_for_search_finished() const {
+    threads.main_thread()->wait_for_search_finished();
+}
 
 std::optional<PositionSetError> Engine::set_position(const std::string&              fen,
                                                      const std::vector<std::string>& moves) {
@@ -1489,6 +1498,7 @@ void Engine::resize_threads() {
 
     // Reallocate the hash with the new threadpool size
     set_tt_size(options["Hash"]);
+    dirty = false;  // threads.set clears histories, set_tt_size clears tt
     threads.ensure_network_replicated();
 }
 
@@ -1537,9 +1547,9 @@ void Engine::verify_network() const {
     }
 }
 
-std::unique_ptr<Eval::NNUE::Network> Engine::get_default_network() {
+LargePagePtr<Eval::NNUE::Network> Engine::get_default_network() {
 
-    auto network_ = std::make_unique<NN::Network>();
+    auto network_ = make_unique_large_page<NN::Network>();
 
     network_->load(binaryDirectory, std::filesystem::path{}, networkFile);
 
